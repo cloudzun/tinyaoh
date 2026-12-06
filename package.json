@@ -1,0 +1,22 @@
+{
+  "name": "tinyaoh",
+  "version": "1.0.0",
+  "description": "TinyAOH - Miniature live-timetable and interlocking replica of Shanghai Hongqiao Railway Station (AOH, 16 platforms / 30 tracks)",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "fetch:data": "node scripts/fetch-aoh-timetable.mjs",
+    "fetch:full": "node scripts/fetch-aoh-timetable.mjs --full",
+    "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
+    "dev:cf": "npx wrangler dev",
+    "deploy:cf": "npm run build && npx wrangler deploy"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "vite": "^6.0.3"
+  }
+}
