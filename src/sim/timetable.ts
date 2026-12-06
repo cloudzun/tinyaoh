@@ -40,13 +40,19 @@ const MINUTES_PER_DAY = 1440;
 
 /**
  * 加载静态教学时刻表快照（Vite ?url 打包资源，零外部后端依赖）
+ *
+ * 快照中的 assignedTrack 由离线脚本按“窄窗口”着色生成，与仿真物化窗口不一致，
+ * 会导致运行期大量列车被动态改道；这里加载后按 getScheduledWindow 重算一次股道分配，
+ * 不修改快照文件本身，也不重新联网抓取。
  */
 export async function loadSampleTrainsDataset(): Promise<SampleTrainsDataset> {
   const response = await fetch(sampleTrainsUrl);
   if (!response.ok) {
     throw new Error(`加载虹桥时刻表失败: HTTP ${response.status} ${response.statusText}`);
   }
-  return (await response.json()) as SampleTrainsDataset;
+  const dataset = (await response.json()) as SampleTrainsDataset;
+  recomputeTrackAssignments(dataset.trains);
+  return dataset;
 }
 
 /**
@@ -159,6 +165,83 @@ export function getShanghaiTimeOfDaySeconds(now: Date = new Date()): number {
     if (part.type === 'second') second = Number.parseInt(part.value, 10);
   }
   return hour * 3600 + minute * 60 + second;
+}
+
+/**
+ * 按仿真物化窗口（getScheduledWindow）重算静态股道分配：贪心区间着色，
+ * 优先车场由快照中的 yard 决定（1–19 高速场 / 20–30 综合场），车场均满时溢出到对侧车场。
+ *
+ * 只写回股道相关字段（assignedTrack / gateLabel，溢出时含 yard），不改动到发时刻等数据含义。
+ * 返回股道发生变化的车次数，便于诊断日志。
+ */
+export function recomputeTrackAssignments(records: readonly AohTrainRecord[]): number {
+  interface ColorItem {
+    record: AohTrainRecord;
+    spawnMin: number;
+    exitEndMin: number;
+  }
+
+  const items: ColorItem[] = [];
+  for (const record of records) {
+    const w = getScheduledWindow(record, 0);
+    if (!w) continue;
+    items.push({ record, spawnMin: w.spawnMin, exitEndMin: w.exitEndMin });
+  }
+
+  // 与离线脚本一致：按上线时刻升序做贪心区间着色
+  items.sort(
+    (a, b) =>
+      a.spawnMin - b.spawnMin || a.record.trainCode.localeCompare(b.record.trainCode),
+  );
+
+  const trackEnd = new Array<number>(31).fill(Number.NEGATIVE_INFINITY);
+  let changed = 0;
+
+  for (const item of items) {
+    const preferredYard = item.record.yard;
+    const rangeStart = preferredYard === 'HIGH_SPEED' ? 1 : 20;
+    const rangeEnd = preferredYard === 'HIGH_SPEED' ? 19 : 30;
+
+    let chosen = -1;
+    for (let tr = rangeStart; tr <= rangeEnd; tr++) {
+      if (trackEnd[tr] <= item.spawnMin) {
+        chosen = tr;
+        break;
+      }
+    }
+    if (chosen === -1) {
+      for (let tr = 1; tr <= 30; tr++) {
+        if (trackEnd[tr] <= item.spawnMin) {
+          chosen = tr;
+          break;
+        }
+      }
+    }
+    if (chosen === -1) {
+      // 30 条股道同时占用时的兜底：复用最早腾空的股道
+      let minEnd = Number.POSITIVE_INFINITY;
+      for (let tr = 1; tr <= 30; tr++) {
+        if (trackEnd[tr] < minEnd) {
+          minEnd = trackEnd[tr];
+          chosen = tr;
+        }
+      }
+    }
+
+    trackEnd[chosen] = item.exitEndMin;
+
+    const yard = chosen <= 19 ? 'HIGH_SPEED' : 'COMPREHENSIVE';
+    if (item.record.assignedTrack !== chosen) {
+      item.record.assignedTrack = chosen;
+      changed++;
+    }
+    if (item.record.yard !== yard) {
+      item.record.yard = yard;
+    }
+    item.record.gateLabel = `A${chosen} / B${chosen}`;
+  }
+
+  return changed;
 }
 
 /**

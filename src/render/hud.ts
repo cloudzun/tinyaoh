@@ -1,6 +1,11 @@
 import type { TrainLiveSnapshot } from '../api/liveRailway.ts';
 import type { SimTrainRuntime, YardOccupancy } from '../sim/physics.ts';
-import type { TimePlayMode, TrainScheduleStatus } from '../sim/timetable.ts';
+import {
+  getScheduledWindow,
+  isMinuteInWindow,
+  type TimePlayMode,
+  type TrainScheduleStatus,
+} from '../sim/timetable.ts';
 import type {
   ActiveTrain,
   DispatchLogEntry,
@@ -126,6 +131,17 @@ function isWaitingSignal(activeTrain: ActiveTrain | null): boolean {
   return Boolean((activeTrain as SimTrainRuntime).waitingSignal);
 }
 
+/**
+ * 12306 实况是否实际不可用：无预计时刻，或返回“失败 / 暂无 / 未开检”类提示时，
+ * 都不应落到绿色“正点”，而应显示中性“无实况”。
+ */
+function isLiveStatusUnavailable(snap: TrainLiveSnapshot): boolean {
+  if (!snap.estimatedTime) {
+    return true;
+  }
+  return /失败|暂无|未开检/.test(snap.statusMessage ?? '');
+}
+
 function liveryBadgeClass(emuModel: string): string {
   const upper = emuModel.toUpperCase();
   if (upper.startsWith('CR400AF')) return 'af';
@@ -165,6 +181,7 @@ export class TinyAohHud {
   private drawerToggleBtnEl!: HTMLButtonElement;
   private trainDrawerEl!: HTMLElement;
   private drawerCountEl!: HTMLElement;
+  private truncHintEl!: HTMLElement;
   private searchInputEl!: HTMLInputElement;
   private trainListBodyEl!: HTMLElement;
   private inspectorCardEl!: HTMLElement;
@@ -183,6 +200,11 @@ export class TinyAohHud {
 
   private latestStatuses: TrainScheduleStatus[] = [];
   private latestSelectedCode: string | null = null;
+  private latestSimMinute = 0;
+  private currentTrainCode: string | null = null;
+  private pendingAutoScroll = false;
+  /** 大屏列表窗口起点：打开大屏 / 改筛选 / 改搜索时重算居中，其余时间冻结，避免内容在眼前漂移 */
+  private windowStart: number | null = null;
 
   private lastMetarSig = '';
   private lastTrainListSig = '';
@@ -319,6 +341,7 @@ export class TinyAohHud {
             spellcheck="false"
           />
         </div>
+        <div class="drawer-trunc-hint hidden" id="train-drawer-trunc"></div>
         <div class="drawer-table-wrap">
           <table class="drawer-table">
             <thead>
@@ -372,6 +395,7 @@ export class TinyAohHud {
     this.drawerToggleBtnEl = this.root.querySelector('#btn-train-drawer')!;
     this.trainDrawerEl = this.root.querySelector('#train-drawer')!;
     this.drawerCountEl = this.root.querySelector('#train-drawer-count')!;
+    this.truncHintEl = this.root.querySelector('#train-drawer-trunc')!;
     this.searchInputEl = this.root.querySelector('#train-search-input')!;
     this.trainListBodyEl = this.root.querySelector('#train-list-body')!;
     this.inspectorCardEl = this.root.querySelector('#inspector-card')!;
@@ -466,6 +490,7 @@ export class TinyAohHud {
       this.root.querySelectorAll<HTMLButtonElement>('[data-yard]').forEach((b) => {
         b.classList.toggle('active', b.dataset.yard === this.yardFilter);
       });
+      this.windowStart = null;
       this.renderTrainTable();
     });
 
@@ -476,12 +501,14 @@ export class TinyAohHud {
       this.root.querySelectorAll<HTMLButtonElement>('[data-state]').forEach((b) => {
         b.classList.toggle('active', b.dataset.state === this.stateFilter);
       });
+      this.windowStart = null;
       this.renderTrainTable();
     });
 
     // IRON LAW 2: Input listener only filters & diffs tbody; outer container never replaced
     this.searchInputEl.addEventListener('input', () => {
       this.searchQuery = this.searchInputEl.value.trim().toLowerCase();
+      this.windowStart = null;
       this.renderTrainTable();
     });
 
@@ -551,6 +578,9 @@ export class TinyAohHud {
     this.trainDrawerEl.classList.toggle('hidden', !open);
     this.drawerToggleBtnEl.classList.toggle('active', open);
     if (open) {
+      // 每次打开大屏都重新居中到当前仿真时刻附近（在站 / 即将到发）
+      this.windowStart = null;
+      this.pendingAutoScroll = true;
       this.renderTrainTable();
     }
   }
@@ -593,6 +623,7 @@ export class TinyAohHud {
   public update(vm: HudViewModel): void {
     this.latestStatuses = vm.trainStatuses;
     this.latestSelectedCode = vm.selectedTrainCode;
+    this.latestSimMinute = Math.floor((((vm.simSeconds % 86400) + 86400) % 86400) / 60);
 
     // 1. Text & mini occupancy bar updates only (no DOM tree replacement in top bar)
     this.clockEl.textContent = `${formatClockSeconds(vm.simSeconds)}${vm.playMode === 'LIVE' ? ' 实时' : ''}`;
@@ -725,8 +756,26 @@ export class TinyAohHud {
     const filtered = this.getFilteredTrains();
     this.drawerCountEl.textContent = `${filtered.length}/${this.latestStatuses.length} 趟`;
 
-    const visible = filtered.slice(0, 200);
-    const sig = `${this.latestSelectedCode ?? ''}|${visible
+    // 当前仿真时刻“在站 / 即将到发”的车次在全量筛选结果中定位；窗口起点仅在打开大屏、
+    // 改筛选/搜索时重算居中，其余时间冻结，避免列表内容在眼前滑动。
+    this.currentTrainCode = this.findCurrentTrainCode(filtered);
+    const maxStart = Math.max(0, filtered.length - 200);
+    // filtered 为空（数据未就绪或无匹配）时不冻结起点，待数据到达后的渲染再居中
+    if (filtered.length > 0 && (this.windowStart === null || this.windowStart > maxStart)) {
+      const anchor = this.currentTrainCode
+        ? Math.max(0, filtered.findIndex((item) => item.record.trainCode === this.currentTrainCode))
+        : 0;
+      this.windowStart = Math.min(Math.max(0, anchor - 100), maxStart);
+    }
+    const start = this.windowStart ?? 0;
+    const visible = filtered.slice(start, start + 200);
+    const truncated = filtered.length > visible.length;
+    this.truncHintEl.textContent = truncated
+      ? `显示 ${start + 1}–${start + visible.length} / 共 ${filtered.length} 趟，可用筛选/搜索缩小范围`
+      : '';
+    this.truncHintEl.classList.toggle('hidden', !truncated);
+
+    const sig = `${this.latestSelectedCode ?? ''}|${this.currentTrainCode ?? ''}|${visible
       .map((s) => {
         const speedKmh = s.activeTrain ? Math.round(s.activeTrain.speedMps * 3.6) : -1;
         const waiting = isWaitingSignal(s.activeTrain) ? 'W' : '';
@@ -735,8 +784,14 @@ export class TinyAohHud {
       })
       .join(';')}`;
 
-    if (sig === this.lastTrainListSig) return;
+    if (sig === this.lastTrainListSig) {
+      this.applyPendingAutoScroll();
+      return;
+    }
     this.lastTrainListSig = sig;
+    // 行高会随“km/h 速度行 / 改道徽章”出现消失而变化，重渲染前记住视口顶部行，
+    // 渲染后按同一行同一偏移恢复，避免内容在眼前上下漂移。
+    const topAnchor = this.pendingAutoScroll ? null : this.captureTopRowAnchor();
 
     if (visible.length === 0) {
       this.trainListBodyEl.innerHTML = `
@@ -746,6 +801,7 @@ export class TinyAohHud {
           </td>
         </tr>
       `;
+      this.applyPendingAutoScroll();
       return;
     }
 
@@ -753,6 +809,7 @@ export class TinyAohHud {
       .map((item) => {
         const rec = item.record;
         const isSel = rec.trainCode === this.latestSelectedCode;
+        const isCurrent = rec.trainCode === this.currentTrainCode;
         const st = stateBadgeInfo(item.status, isWaitingSignal(item.activeTrain));
         const yardTag = item.effectiveTrack <= 19 ? '高速' : '综合';
         const rerouteHtml =
@@ -769,7 +826,7 @@ export class TinyAohHud {
           delayMin > 0 ? `<span class="status-badge amber">晚点 +${delayMin}分</span>` : '';
 
         return `
-          <tr class="drawer-row ${isSel ? 'selected' : ''}" data-train-code="${escapeHtml(rec.trainCode)}">
+          <tr class="drawer-row ${isSel ? 'selected' : ''} ${isCurrent ? 'current' : ''}" data-train-code="${escapeHtml(rec.trainCode)}">
             <td class="mono" style="font-weight:700;">
               ${escapeHtml(rec.trainCode)}
               <div class="muted" style="font-size:10px;font-weight:400;">${roleLabelZh(rec.role)}</div>
@@ -799,6 +856,74 @@ export class TinyAohHud {
         `;
       })
       .join('');
+
+    if (topAnchor) {
+      this.restoreTopRowAnchor(topAnchor);
+    }
+    this.applyPendingAutoScroll();
+  }
+
+  private captureTopRowAnchor(): { code: string; offset: number } | null {
+    const wrap = this.trainDrawerEl.querySelector<HTMLElement>('.drawer-table-wrap');
+    if (!wrap) return null;
+    const wrapTop = wrap.getBoundingClientRect().top;
+    const rows = this.trainListBodyEl.querySelectorAll<HTMLElement>('tr[data-train-code]');
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > wrapTop + 1) {
+        const code = row.dataset.trainCode;
+        return code ? { code, offset: rect.top - wrapTop } : null;
+      }
+    }
+    return null;
+  }
+
+  private restoreTopRowAnchor(anchor: { code: string; offset: number }): void {
+    const wrap = this.trainDrawerEl.querySelector<HTMLElement>('.drawer-table-wrap');
+    if (!wrap) return;
+    const rows = this.trainListBodyEl.querySelectorAll<HTMLElement>('tr[data-train-code]');
+    const row = Array.from(rows).find((item) => item.dataset.trainCode === anchor.code);
+    if (!row) return;
+    const delta = row.getBoundingClientRect().top - wrap.getBoundingClientRect().top - anchor.offset;
+    wrap.scrollTop = Math.max(0, wrap.scrollTop + delta);
+  }
+
+  /**
+   * 找到当前仿真时刻“在站 / 即将到发”的车次：优先时间窗命中，否则取上线时刻最近的一趟
+   */
+  private findCurrentTrainCode(list: readonly TrainScheduleStatus[]): string | null {
+    const m = this.latestSimMinute;
+    let nearest: { code: string; distance: number } | null = null;
+    for (const item of list) {
+      const w = getScheduledWindow(item.record, item.delayMinutes ?? 0);
+      if (!w) continue;
+      if (isMinuteInWindow(m, w.spawnMin, w.exitEndMin)) {
+        return item.record.trainCode;
+      }
+      const distance = Math.abs(w.spawnMin - m);
+      if (!nearest || distance < nearest.distance) {
+        nearest = { code: item.record.trainCode, distance };
+      }
+    }
+    return nearest?.code ?? null;
+  }
+
+  private applyPendingAutoScroll(): void {
+    if (!this.pendingAutoScroll) return;
+    // 数据未就绪（尚无当前车次 / 行尚未渲染）时保留标记，等数据到达后的下一次渲染再执行
+    if (!this.currentTrainCode) return;
+    const wrap = this.trainDrawerEl.querySelector<HTMLElement>('.drawer-table-wrap');
+    const rows = this.trainListBodyEl.querySelectorAll<HTMLElement>('tr[data-train-code]');
+    if (!wrap) return;
+    const target = Array.from(rows).find(
+      (row) => row.dataset.trainCode === this.currentTrainCode,
+    );
+    if (!target) return;
+    const wrapRect = wrap.getBoundingClientRect();
+    const rowRect = target.getBoundingClientRect();
+    const delta = rowRect.top - wrapRect.top - (wrap.clientHeight - rowRect.height) / 2;
+    wrap.scrollTop = Math.max(0, wrap.scrollTop + delta);
+    this.pendingAutoScroll = false;
   }
 
   private updateInspector(vm: HudViewModel): void {
@@ -854,9 +979,11 @@ export class TinyAohHud {
         const statusBadge =
           snap.statusSource === 'fallback'
             ? '<span class="status-badge dim">快照兜底</span>'
-            : snap.delayMinutes > 0
-              ? `<span class="status-badge amber">晚点 +${snap.delayMinutes} 分</span>`
-              : '<span class="status-badge emerald">正点</span>';
+            : isLiveStatusUnavailable(snap)
+              ? '<span class="status-badge slate">无实况</span>'
+              : snap.delayMinutes > 0
+                ? `<span class="status-badge amber">晚点 +${snap.delayMinutes} 分</span>`
+                : '<span class="status-badge emerald">正点</span>';
         const msgHtml = snap.statusMessage
           ? `<div class="live-status-sub" title="${escapeHtml(snap.statusMessage)}">${escapeHtml(snap.statusMessage)}</div>`
           : '';

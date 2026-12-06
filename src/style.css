@@ -389,6 +389,16 @@ body {
   align-items: center;
 }
 
+.drawer-trunc-hint {
+  font-size: 11px;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 8px;
+  padding: 4px 10px;
+  line-height: 1.4;
+}
+
 .search-input {
   flex: 1 1 200px;
   width: 100%;
@@ -443,6 +453,11 @@ body {
 
 .drawer-row:hover {
   background: rgba(56, 189, 248, 0.14);
+}
+
+.drawer-row.current {
+  background: rgba(56, 189, 248, 0.1);
+  box-shadow: inset 3px 0 0 rgba(56, 189, 248, 0.85);
 }
 
 .drawer-row.selected {

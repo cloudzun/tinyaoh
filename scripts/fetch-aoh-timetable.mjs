@@ -986,21 +986,22 @@ function assignYardAndTracks(trains) {
           : 'HIGH_SPEED';
     }
 
+    // 占用区间必须与前端仿真 getScheduledWindow（src/sim/timetable.ts）完全一致，否则运行期改道
     let winStart;
     let winEnd;
     if (t.role === 'ORIGINATING') {
       const dep = t.aohDepartMin ?? 0;
-      winStart = dep - 18;
-      winEnd = dep + 3;
+      winStart = Math.max(0, dep - 18);
+      winEnd = dep + 4;
     } else if (t.role === 'TERMINATING') {
       const arr = t.aohArriveMin ?? 0;
-      winStart = arr - 3;
-      winEnd = arr + 12;
+      winStart = Math.max(0, arr - 4);
+      winEnd = arr + 16;
     } else {
-      const arr = t.aohArriveMin ?? 0;
-      const dep = t.aohDepartMin ?? arr + 2;
-      winStart = arr - 3;
-      winEnd = Math.max(dep + 3, arr + 5);
+      const baseArr = t.aohArriveMin ?? (t.aohDepartMin ?? 0) - 3;
+      const dep = t.aohDepartMin ?? baseArr + 3;
+      winStart = Math.max(0, baseArr - 4);
+      winEnd = Math.max(baseArr + 1, dep < baseArr ? dep + 1440 : dep) + 4;
     }
 
     return {

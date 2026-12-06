@@ -8,7 +8,7 @@
 - **目标**：搭建干净的 TypeScript + Vite 骨架，完成 12306 + `api.rail.re` 离线快照抓取工具并产出首批真实数据集。
 - **核心产物**：
   - `package.json`, `tsconfig.json`, `vite.config.ts`, `index.html`
-  - `src/types/railway.ts`（对齐 [ARCHITECTURE.md](file:///d:/github/tinyaoh/docs/ARCHITECTURE.md) 接口定义）
+  - `src/types/railway.ts`（对齐 [ARCHITECTURE.md](ARCHITECTURE.md) 接口定义）
   - `scripts/fetch-aoh-timetable.mjs`
   - `data/sample-aoh-trains.json`（至少包含 150+ 趟真实虹桥站始发、终到、经停过路车次及 `emuNos`）
 - **验收标准**：
